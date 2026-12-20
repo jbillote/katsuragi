@@ -1,0 +1,7 @@
+[package]
+name = "katsuragi-capture"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+scap.workspace = true

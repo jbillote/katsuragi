@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/capture",
     "crates/ui"
 ]
 resolver = "3"
@@ -10,3 +11,4 @@ edition = "2024"
 
 [workspace.dependencies]
 gpui-kit = "1.0.0"
+scap = "0.0.8"
