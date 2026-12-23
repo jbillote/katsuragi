@@ -4,6 +4,9 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::Disableable;
 use gpui_kit::*;
 
+use gpui_kit::component::select::{Select, SelectItem, SelectState, SearchableVec};
+use katsuragi_capture::get_capture_targets;
+
 struct TimerView {
     timer: Entity<Timer>,
     /// Redraws the view once a second while the timer runs. Dropping it cancels it.
@@ -105,6 +108,14 @@ impl Render for TimerView {
             .items_center()
             .justify_center()
             .gap_2()
+            .child(
+                Button::new("window-select")
+                    .primary()
+                    .label("Select Window")
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        open_window_select(cx);
+                    })),
+            )
             .child(format!("{:02}:{:02}:{:02}", elapsed / 3600, (elapsed / 60) % 60, elapsed % 60))
             .child(
                 div()
@@ -158,6 +169,93 @@ impl Render for TimerView {
                     ),
             )
     }
+}
+
+/// Window select dropdown row
+#[derive(Clone)]
+struct CaptureTargetItem {
+    /// The window's scap target ID.
+    id: u32,
+    title: SharedString,
+}
+
+impl From<katsuragi_capture::CaptureWindow> for CaptureTargetItem {
+    fn from(window: katsuragi_capture::CaptureWindow) -> Self {
+        Self { id: window.id, title: window.title.into() }
+    }
+}
+
+impl SelectItem for CaptureTargetItem {
+    type Value = u32;
+
+    fn title(&self) -> SharedString {
+        self.title.clone()
+    }
+
+    fn value(&self) -> &u32 {
+        &self.id
+    }
+}
+
+struct WindowSelectView {
+    targets: Entity<SelectState<SearchableVec<CaptureTargetItem>>>,
+}
+
+impl WindowSelectView {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let items = get_capture_targets()
+            .into_iter()
+            .map(CaptureTargetItem::from)
+            .collect::<Vec<_>>();
+
+        let targets = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(items), None, window, cx).searchable(true)
+        });
+
+        Self { targets }
+    }
+}
+
+impl Render for WindowSelectView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .p_4()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .child(
+                        Select::new(&self.targets)
+                            .id("capture-target")
+                            .placeholder("Select a window")
+                            .w_full(),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_center()
+                    .child(Button::new("confirm-window").primary().label("Confirm")),
+            )
+    }
+}
+
+fn open_window_select(cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(480.), px(360.)), cx);
+
+    open_window(WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        ..Default::default()
+    }, cx, |window, cx| {
+        window.set_window_title("Select Window");
+        cx.new(|cx| WindowSelectView::new(window, cx))
+    })
+    .detach_and_log_err(cx);
 }
 
 fn main() {
