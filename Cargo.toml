@@ -10,5 +10,6 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
-gpui-kit = "1.0.0"
+gpui-kit = "1.1.0"
 scap = "0.0.8"
+katsuragi-capture = { path = "crates/capture" }

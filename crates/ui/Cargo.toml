@@ -5,3 +5,4 @@ edition.workspace = true
 
 [dependencies]
 gpui-kit = { workspace = true }
+katsuragi-capture = { workspace = true }
