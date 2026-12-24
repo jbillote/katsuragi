@@ -1,11 +1,12 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::Disableable;
+use gpui_kit::component::{ActiveTheme, Disableable};
 use gpui_kit::*;
 
-use gpui_kit::component::select::{Select, SelectItem, SelectState, SearchableVec};
-use katsuragi_capture::get_capture_targets;
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
+use katsuragi_capture::{CaptureWindow, PreviewFrame, WindowPreview, get_capture_targets};
 
 struct TimerView {
     timer: Entity<Timer>,
@@ -70,7 +71,10 @@ impl TimerView {
             resumed_at: Instant::now(),
         });
 
-        Self { timer, ticker: None }
+        Self {
+            timer,
+            ticker: None,
+        }
     }
 
     fn start_ticker(&mut self, cx: &mut Context<Self>) {
@@ -116,7 +120,12 @@ impl Render for TimerView {
                         open_window_select(cx);
                     })),
             )
-            .child(format!("{:02}:{:02}:{:02}", elapsed / 3600, (elapsed / 60) % 60, elapsed % 60))
+            .child(format!(
+                "{:02}:{:02}:{:02}",
+                elapsed / 3600,
+                (elapsed / 60) % 60,
+                elapsed % 60
+            ))
             .child(
                 div()
                     .flex()
@@ -126,7 +135,11 @@ impl Render for TimerView {
                     .child(
                         Button::new("start-stop")
                             .primary()
-                            .label(if state == TimerState::Stopped { "Start" } else { "Stop" })
+                            .label(if state == TimerState::Stopped {
+                                "Start"
+                            } else {
+                                "Stop"
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let starting = this.timer.update(cx, |timer, cx| {
                                     let starting = timer.state == TimerState::Stopped;
@@ -148,7 +161,11 @@ impl Render for TimerView {
                     .child(
                         Button::new("pause")
                             .primary()
-                            .label(if state == TimerState::Paused { "Resume" } else { "Pause" })
+                            .label(if state == TimerState::Paused {
+                                "Resume"
+                            } else {
+                                "Pause"
+                            })
                             .disabled(state == TimerState::Stopped)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let running = this.timer.update(cx, |timer, cx| {
@@ -181,7 +198,10 @@ struct CaptureTargetItem {
 
 impl From<katsuragi_capture::CaptureWindow> for CaptureTargetItem {
     fn from(window: katsuragi_capture::CaptureWindow) -> Self {
-        Self { id: window.id, title: window.title.into() }
+        Self {
+            id: window.id,
+            title: window.title.into(),
+        }
     }
 }
 
@@ -197,27 +217,119 @@ impl SelectItem for CaptureTargetItem {
     }
 }
 
+const PREVIEW_FPS: u32 = 10;
+
+type TargetSelect = SelectState<SearchableVec<CaptureTargetItem>>;
+
 struct WindowSelectView {
-    targets: Entity<SelectState<SearchableVec<CaptureTargetItem>>>,
+    windows: Vec<CaptureWindow>,
+    targets: Entity<TargetSelect>,
+    _targets_subscription: Subscription,
+    /// Capture of the selected window. Replacing or dropping it stops the old capture.
+    preview: Option<WindowPreview>,
+    /// Copies frames from `preview` into `frame`. Dropping it cancels it.
+    preview_poller: Option<Task<()>>,
+    /// The frame currently on screen.
+    frame: Option<Arc<RenderImage>>,
 }
 
 impl WindowSelectView {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let items = get_capture_targets()
-            .into_iter()
+        let windows = get_capture_targets();
+        let items = windows
+            .iter()
+            .cloned()
             .map(CaptureTargetItem::from)
             .collect::<Vec<_>>();
 
         let targets = cx.new(|cx| {
             SelectState::new(SearchableVec::new(items), None, window, cx).searchable(true)
         });
+        let _targets_subscription = cx.subscribe_in(
+            &targets,
+            window,
+            |this, _, event: &SelectEvent<SearchableVec<CaptureTargetItem>>, window, cx| {
+                let SelectEvent::Confirm(id) = event;
+                this.show_preview(*id, window, cx);
+            },
+        );
 
-        Self { targets }
+        Self {
+            windows,
+            targets,
+            _targets_subscription,
+            preview: None,
+            preview_poller: None,
+            frame: None,
+        }
+    }
+
+    /// Starts previewing the window with this ID, or clears the preview for `None`.
+    fn show_preview(&mut self, id: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
+        self.preview_poller = None;
+        self.preview = id
+            .and_then(|id| self.windows.iter().find(|w| w.id == id))
+            .map(|w| WindowPreview::start(w, PREVIEW_FPS));
+        self.set_frame(None, window, cx);
+
+        if self.preview.is_some() {
+            self.preview_poller = Some(cx.spawn_in(window, async move |this, cx| {
+                let interval = Duration::from_secs(1) / PREVIEW_FPS;
+                loop {
+                    cx.background_executor().timer(interval).await;
+                    let updated = this.update_in(cx, |this, window, cx| {
+                        let Some(frame) = this.preview.as_ref().and_then(WindowPreview::take_frame)
+                        else {
+                            return;
+                        };
+                        let image = frame_to_image(frame);
+                        if image.is_some() {
+                            this.set_frame(image, window, cx);
+                        }
+                    });
+                    if updated.is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+
+    /// Replaces the frame on screen, freeing the old one's GPU texture.
+    fn set_frame(
+        &mut self,
+        frame: Option<Arc<RenderImage>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(old) = std::mem::replace(&mut self.frame, frame) {
+            if let Err(err) = window.drop_image(old) {
+                eprintln!("failed to free preview frame: {err}");
+            }
+        }
+        cx.notify();
     }
 }
 
+/// Wraps a captured BGRA frame for gpui, which expects BGRA pixels.
+fn frame_to_image(frame: PreviewFrame) -> Option<Arc<RenderImage>> {
+    let buffer = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+}
+
 impl Render for WindowSelectView {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let has_selection = self.targets.read(cx).selected_value().is_some();
+        let theme = cx.theme();
+        let preview: AnyElement = match (&self.frame, &self.preview) {
+            (Some(frame), _) => img(frame.clone())
+                .size_full()
+                .object_fit(ObjectFit::Contain)
+                .into_any_element(),
+            (None, Some(_)) => "Waiting for the window…".into_any_element(),
+            (None, None) => "Select a window to preview it".into_any_element(),
+        };
+
         div()
             .flex()
             .flex_col()
@@ -225,54 +337,74 @@ impl Render for WindowSelectView {
             .p_4()
             .gap_4()
             .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .items_center()
-                    .child(
-                        Select::new(&self.targets)
-                            .id("capture-target")
-                            .placeholder("Select a window")
-                            .w_full(),
-                    ),
+                div().w_full().child(
+                    Select::new(&self.targets)
+                        .id("capture-target")
+                        .placeholder("Select a window")
+                        .w_full(),
+                ),
             )
             .child(
                 div()
+                    .id("window-preview")
                     .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .p_2()
+                    .items_center()
                     .justify_center()
-                    .child(Button::new("confirm-window").primary().label("Confirm")),
+                    .border_1()
+                    .border_color(theme.border)
+                    .rounded(theme.radius)
+                    .bg(theme.muted)
+                    .text_color(theme.muted_foreground)
+                    .child(preview),
+            )
+            .child(
+                div().flex().justify_center().child(
+                    Button::new("confirm-window")
+                        .primary()
+                        .label("Confirm")
+                        .disabled(!has_selection),
+                ),
             )
     }
 }
 
 fn open_window_select(cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(480.), px(360.)), cx);
+    let bounds = Bounds::centered(None, size(px(640.), px(560.)), cx);
 
-    open_window(WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        ..Default::default()
-    }, cx, |window, cx| {
-        window.set_window_title("Select Window");
-        cx.new(|cx| WindowSelectView::new(window, cx))
-    })
+    open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            ..Default::default()
+        },
+        cx,
+        |window, cx| {
+            window.set_window_title("Select Window");
+            cx.new(|cx| WindowSelectView::new(window, cx))
+        },
+    )
     .detach_and_log_err(cx);
 }
 
 fn main() {
-    application()
-        .with_assets(assets::Assets)
-        .run(|cx| { 
-            init(cx);
+    application().with_assets(assets::Assets).run(|cx| {
+        init(cx);
 
-            let bounds = Bounds::centered(None, size(px(1024.), px(768.)), cx);
+        let bounds = Bounds::centered(None, size(px(1024.), px(768.)), cx);
 
-            open_window(WindowOptions{
+        open_window(
+            WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
-            }, cx, |window,cx| {
+            },
+            cx,
+            |window, cx| {
                 window.set_window_title("Katsuragi");
                 cx.new(TimerView::new)
-            })
-            .detach_and_log_err(cx);
-        })
+            },
+        )
+        .detach_and_log_err(cx);
+    })
 }
