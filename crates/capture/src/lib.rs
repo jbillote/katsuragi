@@ -1,6 +1,11 @@
+mod exp_font;
+mod hud;
+mod level_font;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::SystemTime;
 
 use scap::Target;
 use scap::capturer::{Capturer, Options};
@@ -124,4 +129,29 @@ fn run_capture(id: u32, fps: u32, latest: &Mutex<Option<PreviewFrame>>, stop: &A
         }
     }
     capturer.stop_capture();
+}
+
+/// A single EXP reading at `timestamp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpReading {
+    /// When the frame was read.
+    pub timestamp: SystemTime,
+    pub level: u32,
+    /// EXP gained so far within the current level.
+    pub exp: u64,
+}
+
+/// Reads the character's level and EXP from the status bar in a frame of the
+/// MapleStory window.
+///
+/// Returns `None` if the status bar is hidden, covered, or scaled, or if a digit
+/// can't be read with confidence.
+pub fn read_exp(frame: &PreviewFrame) -> Option<ExpReading> {
+    let timestamp = SystemTime::now();
+    let (level, exp) = hud::read_level_and_exp(frame)?;
+    Some(ExpReading {
+        timestamp,
+        level,
+        exp,
+    })
 }

@@ -8,7 +8,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
-use katsuragi_capture::{CaptureWindow, PreviewFrame, WindowPreview, get_capture_targets};
+use katsuragi_capture::{
+    CaptureWindow, PreviewFrame, WindowPreview, get_capture_targets, read_exp,
+};
 
 struct TimerView {
     timer: Entity<Timer>,
@@ -16,8 +18,10 @@ struct TimerView {
     ticker: Option<Task<()>>,
     /// Current window being read.
     selected_window: Option<CaptureWindow>,
+    /// Reads EXP from the selected window. Dropping it cancels it.
+    exp_reader: Option<Task<()>>,
     preview: Entity<LivePreview>,
-    /// Whether the preview section is expanded. While collapsed, nothing is captured.
+    /// Whether the preview section is expanded. While collapsed, the preview captures nothing.
     preview_open: bool,
 }
 
@@ -82,6 +86,7 @@ impl TimerView {
             timer,
             ticker: None,
             selected_window: None,
+            exp_reader: None,
             preview: cx.new(|_| LivePreview::new()),
             preview_open: true,
         }
@@ -109,9 +114,37 @@ impl TimerView {
     }
 
     fn set_selected_window(&mut self, window: CaptureWindow, cx: &mut Context<Self>) {
+        self.start_exp_reader(&window, cx);
         self.selected_window = Some(window);
         self.sync_preview(cx);
         cx.notify();
+    }
+
+    /// Reads the level and EXP from `window` once a second.
+    /// For now, prints any changes to the console.
+    fn start_exp_reader(&mut self, window: &CaptureWindow, cx: &mut Context<Self>) {
+        let capture = WindowPreview::start(window, EXP_READS_PER_SECOND);
+        let executor = cx.background_executor().clone();
+        self.exp_reader = Some(cx.background_spawn(async move {
+            let interval = Duration::from_secs(1) / EXP_READS_PER_SECOND;
+            let mut last = None;
+            loop {
+                executor.timer(interval).await;
+                let Some(frame) = capture.take_frame() else {
+                    continue;
+                };
+                let reading = read_exp(&frame);
+                let progress = reading.map(|reading| (reading.level, reading.exp));
+                if last == Some(progress) {
+                    continue;
+                }
+                last = Some(progress);
+                match reading {
+                    Some(reading) => println!("{reading:?}"),
+                    None => println!("Couldn't read level and EXP from the window"),
+                }
+            }
+        }));
     }
 
     fn set_preview_open(&mut self, open: bool, cx: &mut Context<Self>) {
@@ -270,6 +303,7 @@ impl SelectItem for CaptureTargetItem {
 }
 
 const PREVIEW_FPS: u32 = 10;
+const EXP_READS_PER_SECOND: u32 = 1;
 
 /// A live, scaled-to-fit view of one window's capture.
 struct LivePreview {
