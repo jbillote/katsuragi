@@ -1,0 +1,7 @@
+[package]
+name = "katsuragi-tracker"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+katsuragi-capture.workspace = true
